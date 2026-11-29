@@ -156,6 +156,12 @@ def apply_mojito(report, bootstrap=False, accept=False):
     prev = git("rev-parse", "-q", "--verify", f"refs/heads/{SNAP_BRANCH}", check=False)
     prev_tree = git("rev-parse", f"{prev}:kernel", check=False) if prev else ""
     report["mojito"] = {"head": sha, "tree": tree, "applied": [], "skipped": []}
+    if not tree:
+        # drivers/kernelsu is not a folder there (e.g. a symlink to backslashxx's
+        # local checkout): no source to take, so leave kernel/ as it is.
+        report["mojito"]["skipped"].append({"sha": sha, "subject": subject,
+                                            "why": f"{MOJITO_DIR} is not a folder there (no source to sync)"})
+        return 0
     if prev_tree == tree:
         return 0
     if not prev and not bootstrap:
