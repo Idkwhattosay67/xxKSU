@@ -101,16 +101,14 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 	if (!ksu_should_destroy_context(str, size, true))
 		return 0;
 
- // this is wrong, this just fucks up ratelimit, rethink later, also better to catch in userspace
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(3, 5, 0) && defined(CONFIG_AUDIT)
-	for (int i = 0; i < 16; i++) {
+	{
 		struct audit_buffer *ab = audit_log_start(audit_context(), GFP_ATOMIC, AUDIT_SELINUX_ERR);
-		if (!i) {
+		if (ab) {
 			audit_log_format(ab, "op=setxattr invalid_context=");
 			audit_log_n_untrustedstring(ab, str, size);
-		} else
-			audit_log_format(ab, "");
-		audit_log_end(ab);
+			audit_log_end(ab);
+		}
 	}
 #endif
 	// destroy
@@ -221,7 +219,7 @@ bail_out:
 }
 
 // sel_open_handle_status hijack
-#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_HAS_SELINUX_STATE)
+#if LINUX_VERSION_CODE < KERNEL_VERSION(6, 4, 0) && defined(KSU_COMPAT_USE_SELINUX_STATE)
 extern struct selinux_state selinux_state;
 #define ksu_selinux_kernel_status_page() selinux_kernel_status_page(&selinux_state)
 #else
@@ -275,13 +273,12 @@ static __nocfi int ksu_sel_open_handle_status(struct inode *inode, struct file *
 	if (current_uid().val < 10000)
 		goto orig_page;
 
-	assume(!!ksu_fake_status_page);
 	if (unlikely(!ksu_fake_status_page))
 		goto orig_page;
 
 	filp->private_data = ksu_fake_status_page;
 
-	pr_info("selinux_hide: sel_open_handle_status: served fake_page\n");
+	pr_info_ratelimited("selinux_hide: sel_open_handle_status: served fake_page\n");
 	return 0;
 
 orig_page:
@@ -330,7 +327,7 @@ static int ksu_selinux_hide_init_thread(void *data)
 {
 	set_user_nice(current, 19); // low prio
 
-	if (*(volatile bool *)&ksu_vfs_read_hook)
+	while (*(volatile bool *)&ksu_vfs_read_hook)
 		msleep(1000);
 
 	const char *ksu_domain_args[] = { KERNEL_SU_DOMAIN, NULL };
@@ -353,8 +350,10 @@ try_again:
 		
 	msleep(1000);
 	tries = tries + 1;
-	if (tries > 10)
-		return 0;
+	if (tries > 10) {
+		pr_warn("selinux_hide: fake status page unavailable, continuing remaining hooks\n");
+		goto page_ok;
+	}
 
 	goto try_again;
 
