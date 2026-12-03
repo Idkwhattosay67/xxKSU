@@ -73,6 +73,19 @@ def rebase_on_upstream(report):
     old_head = git("rev-parse", "HEAD")
     res = subprocess.run(["git", "rebase", "-q", "--onto", up, base],
                          text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    kept = []
+    # Each round resolves one stopped commit; the limit only guards against a loop.
+    for _ in range(stack + 1):
+        if res.returncode == 0:
+            break
+        fixed = keep_deletions()
+        if fixed is None:
+            break
+        kept += fixed
+        # The commit can end up with nothing left to commit: skip it then.
+        step = "--skip" if subprocess.run(["git", "diff", "--cached", "--quiet"]).returncode == 0 else "--continue"
+        res = subprocess.run(["git", "rebase", step], text=True, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, env={**os.environ, "GIT_EDITOR": "true"})
     if res.returncode != 0:
         stopped = git("log", "-1", "--format=%h %an: %s", "REBASE_HEAD", check=False)
         files = git("diff", "--name-only", "--diff-filter=U", check=False).splitlines()
@@ -86,7 +99,42 @@ def rebase_on_upstream(report):
         return False
     report["upstream"] = {"new": len(new), "head": up, "base": base, "stack": stack,
                           "commits": [c.split("\t", 2) for c in new]}
+    if kept:
+        report["upstream"]["not_carried"] = [
+            {"file": f, "commits": [c.split("\t", 1) for c in
+                                    git("log", "--format=%H%x09%s", f"{base}..{up}", "--", f).splitlines()]}
+            for f in sorted(set(kept))]
     return True
+
+
+# xxKSU's first commit ("kernel:" by backslashxx) deletes tiann's kernel/ files,
+# because xxKSU brings its own kernel code. When tiann later changes one of
+# those files, the rebase stops on that commit with a modify/delete conflict
+# (status UD: changed in tiann, deleted by the xxKSU commit). Keeping the
+# deletion is always right for xxKSU, so it is done here and the rebase goes
+# on. The tiann commits that touched those files are listed in the release
+# notes ("not carried"), so a fix that xxKSU's own kernel/ also needs can be
+# ported by hand. Any other conflict still stops the sync and opens the issue.
+KEEP_DELETED = ("kernel/",)
+
+
+def keep_deletions():
+    """Resolve a stopped rebase whose only conflicts are xxKSU deletions under
+    KEEP_DELETED. Returns the resolved paths, or None if any other conflict
+    (or none at all) is left."""
+    out = git("status", "--porcelain=v1", "-z", "--untracked-files=no", check=False)
+    conflicts = {}
+    for entry in out.split("\0"):
+        xy, path = entry[:2], entry[3:]
+        if xy in ("DD", "AU", "UD", "UA", "DU", "AA", "UU"):
+            conflicts[path] = xy
+    if not conflicts:
+        return None
+    if any(xy != "UD" or not path.startswith(KEEP_DELETED) for path, xy in conflicts.items()):
+        return None
+    git("rm", "-q", "--", *conflicts)
+    print("Kept the xxKSU deletion of: " + ", ".join(sorted(conflicts)))
+    return sorted(conflicts)
 
 
 # ---------- 2. mojito drivers/kernelsu ----------
@@ -267,6 +315,13 @@ def notes(report, tag):
     else:
         lines.append(f"Based on [{UPSTREAM}@{short(up.get('head', ''))}]"
                      f"(https://github.com/{UPSTREAM}/commit/{up.get('head', '')}).")
+    if up.get("not_carried"):
+        lines += ["", f"Not carried: these {UPSTREAM} changes are to files xxKSU replaces with its own "
+                      "`kernel/` code. Port them by hand if xxKSU needs them:"]
+        for nc in up["not_carried"]:
+            commits = ", ".join(f"[`{short(sha)}`](https://github.com/{UPSTREAM}/commit/{sha}) {subject}"
+                                for sha, subject in nc["commits"]) or "(no commit found)"
+            lines.append(f"- `{nc['file']}`: {commits}")
     if mj.get("applied"):
         lines += ["", f"Applied from [{MOJITO}](https://github.com/{MOJITO}/tree/{MOJITO_BRANCH}) "
                       f"(`{MOJITO_DIR}` → `kernel/`):"]
