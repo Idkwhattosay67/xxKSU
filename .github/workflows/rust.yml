@@ -1,0 +1,117 @@
+name: Build GKI 5.15 with Najip xxKSU and SUSFS
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "GKI 5.15 branch"
+        required: true
+        default: "android13-5.15"
+      xxksu_ref:
+        description: "Najip/xxKSU tag or branch"
+        required: true
+        default: "v3.3.1-xx-20261204-2b6c326b"
+      susfs_branch:
+        description: "susfs4ksu branch"
+        required: true
+        default: "gki-android13-5.15"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /etc/apt/sources.list.d/* /opt/ghc /opt/hostedtoolcache/CodeQL
+
+      - name: Install dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/*
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            git curl wget python3 python-is-python3 make gcc g++ clang lld llvm \
+            bc bison flex libssl-dev libelf-dev cpio zip unzip xz-utils zstd lz4 || \
+            (sudo dpkg --configure -a && sudo apt-get install -f -y)
+
+      - name: Clone GKI 5.15 kernel
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/android-kernel"
+          git clone --depth=1 https://android.googlesource.com/kernel/common.git -b "${{ inputs.kernel_branch }}" "$GITHUB_WORKSPACE/android-kernel/common"
+
+      - name: Setup Najip/xxKSU
+        run: |
+          cd "$GITHUB_WORKSPACE/android-kernel/common"
+          curl -LSs "https://raw.githubusercontent.com/Najip/xxKSU/main/kernel/setup.sh" | bash -s "${{ inputs.xxksu_ref }}"
+
+      - name: Apply susfs4ksu patches
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          git clone --depth=1 https://gitlab.com/simonpunk/susfs4ksu.git -b "${{ inputs.susfs_branch }}" susfs4ksu
+
+          cp -rf susfs4ksu/kernel_patches/fs/* android-kernel/common/fs/
+          cp -rf susfs4ksu/kernel_patches/include/linux/* android-kernel/common/include/linux/
+
+          cd "$GITHUB_WORKSPACE/android-kernel/common"
+          patch -p1 --forward < "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android13-5.15.patch" || true
+
+          cd "$GITHUB_WORKSPACE/android-kernel/common/KernelSU"
+          patch -p1 --forward < "$GITHUB_WORKSPACE/susfs4ksu/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" || true
+
+          find "$GITHUB_WORKSPACE/android-kernel/common" -name "*.rej" -print || true
+
+      - name: Configure defconfig
+        run: |
+          DEFCONFIG="$GITHUB_WORKSPACE/android-kernel/common/arch/arm64/configs/gki_defconfig"
+          cat << 'EOF' >> "$DEFCONFIG"
+
+          CONFIG_KSU=y
+          CONFIG_KSU_TAMPER_SYSCALL_TABLE=y
+          CONFIG_KSU_DEBUG=n
+          CONFIG_KSU_NOPRINTK=y
+          CONFIG_KSU_ENABLE_FULL_UID_CHECKS=n
+          CONFIG_KSU_SHELL_HAS_SU_ALWAYS=n
+
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_EXT4_FS=y
+          CONFIG_KPROBES=y
+          CONFIG_KALLSYMS=y
+          CONFIG_THREAD_INFO_IN_TASK=y
+
+          CONFIG_KSU_SUSFS=y
+          CONFIG_KSU_SUSFS_SUS_PATH=y
+          CONFIG_KSU_SUSFS_SUS_MOUNT=y
+          CONFIG_KSU_SUSFS_AUTO_ADD_SUS_BIND_MOUNT=y
+          CONFIG_KSU_SUSFS_SUS_KSTAT=y
+          CONFIG_KSU_SUSFS_TRY_UMOUNT=y
+          CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+          CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=y
+          CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+          CONFIG_KSU_SUSFS_SUS_MAP=y
+          CONFIG_KSU_SUSFS_ENABLE_LOG=n
+          CONFIG_KSU_SUSFS_SUS_OVERLAYFS=n
+          EOF
+
+          cd "$GITHUB_WORKSPACE/android-kernel/common"
+          make LLVM=1 LLVM_IAS=1 ARCH=arm64 gki_defconfig
+
+      - name: Build kernel
+        run: |
+          cd "$GITHUB_WORKSPACE/android-kernel/common"
+          make -j"$(nproc)" LLVM=1 LLVM_IAS=1 ARCH=arm64 Image
+
+      - name: Package AnyKernel3
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/ak3_out"
+          git clone --depth=1 https://github.com/Kernel-SU/AnyKernel3.git "$GITHUB_WORKSPACE/ak3_out/AnyKernel3"
+          cp "$GITHUB_WORKSPACE/android-kernel/common/arch/arm64/boot/Image" "$GITHUB_WORKSPACE/ak3_out/AnyKernel3/Image"
+          cd "$GITHUB_WORKSPACE/ak3_out/AnyKernel3"
+          zip -r9 "$GITHUB_WORKSPACE/ak3_out/xxKSU-SUSFS-GKI-5.15.zip" . -x ".git*"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gki-5.15-xxksu-susfs
+          path: ak3_out/xxKSU-SUSFS-GKI-5.15.zip
